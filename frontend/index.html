@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repo Autopsy — AI Codebase Investigator</title>
+<style>
+  :root{--bg:#0B0F19;--surface:#111827;--surface2:#1a2436;--text:#e5edf7;
+        --muted:#8fa3bf;--cyan:#06B6D4;--emerald:#10B981;--red:#ef4444;
+        --amber:#f59e0b;--border:#22304a}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  header{padding:28px 20px 8px;text-align:center}
+  h1{margin:0;font-size:34px;letter-spacing:.5px}
+  h1 span{color:var(--cyan)} .tag{color:var(--muted);margin-top:6px}
+  .search{max-width:760px;margin:22px auto;display:flex;gap:10px;padding:0 16px}
+  input{flex:1;background:var(--surface);border:1px solid var(--border);
+    color:var(--text);border-radius:10px;padding:13px 15px;font-size:15px}
+  button{background:var(--cyan);color:#04222b;border:0;border-radius:10px;
+    padding:13px 20px;font-weight:700;cursor:pointer;font-size:15px}
+  button.ghost{background:var(--surface2);color:var(--text);
+    border:1px solid var(--border)}
+  button:disabled{opacity:.5;cursor:wait}
+  main{max-width:1080px;margin:0 auto;padding:10px 16px 60px}
+  #status{text-align:center;color:var(--muted);min-height:22px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+    gap:12px;margin:18px 0}
+  .card{background:var(--surface);border:1px solid var(--border);
+    border-radius:14px;padding:16px}
+  .card b{font-size:26px;display:block} .card small{color:var(--muted)}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+  .tabs button{background:var(--surface);color:var(--muted);
+    border:1px solid var(--border);padding:9px 16px}
+  .tabs button.on{color:#04222b;background:var(--emerald)}
+  .panel{background:var(--surface);border:1px solid var(--border);
+    border-radius:14px;padding:20px;display:none}
+  .panel.on{display:block}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  td,th{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left}
+  code{color:var(--cyan);font-size:13px;word-break:break-all}
+  .pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;
+    font-weight:700}
+  .critical{background:#450a0a;color:#fca5a5}.high{background:#431407;color:#fdba74}
+  .medium{background:#451a03;color:#fcd34d}.low{background:#1e293b;color:#94a3b8}
+  .method{background:#083344;color:#67e8f9}
+  pre{background:#0a0f1a;border:1px solid var(--border);border-radius:10px;
+    padding:12px;overflow:auto;font-size:12.5px;white-space:pre-wrap}
+  .bar{height:8px;background:var(--surface2);border-radius:99px;overflow:hidden}
+  .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--cyan),var(--emerald))}
+  svg{width:100%;height:520px;background:#0a0f1a;border-radius:12px}
+  .node{cursor:pointer} .node text{fill:var(--muted);font-size:10px}
+  .node circle{fill:var(--cyan)} .node.hit circle{fill:var(--red)}
+  .node.sel circle{fill:var(--emerald)}
+  .edge{stroke:#2b3d5c;stroke-width:1}
+  .muted{color:var(--muted)} .row{display:flex;gap:10px;align-items:center}
+  select{background:var(--surface2);color:var(--text);border:1px solid var(--border);
+    border-radius:10px;padding:12px;max-width:100%}
+</style>
+</head>
+<body>
+<header>
+  <h1>🔬 Repo <span>Autopsy</span></h1>
+  <div class="tag">AI Codebase Investigator — architecture, dependencies,
+    API routes, DB schema, risks &amp; change impact from one GitHub URL.</div>
+</header>
+
+<div class="search">
+  <input id="url" placeholder="https://github.com/owner/repository">
+  <button id="go">Autopsy</button>
+  <button id="demo" class="ghost">Demo: analyze itself</button>
+</div>
+<div id="status"></div>
+
+<main id="main" hidden>
+  <h2 id="repoName"></h2>
+  <div class="cards" id="cards"></div>
+  <div class="tabs" id="tabs"></div>
+
+  <section class="panel" id="p-overview"></section>
+  <section class="panel" id="p-graph">
+    <p class="muted">Click a file to see its blast radius — everything that
+      breaks if it changes. Red = affected, green = selected.</p>
+    <svg id="svg" viewBox="0 0 1000 520"></svg>
+    <div id="impact"></div>
+  </section>
+  <section class="panel" id="p-routes"></section>
+  <section class="panel" id="p-schema"></section>
+  <section class="panel" id="p-risks"></section>
+  <section class="panel" id="p-ask">
+    <div class="row">
+      <input id="q" placeholder="Ask the codebase… e.g. where is authentication handled?">
+      <button id="askBtn">Ask</button>
+    </div>
+    <div id="answer" style="margin-top:16px"></div>
+  </section>
+</main>
+
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let jobId=null, report=null;
+
+async function start(body,path){
+  $("#go").disabled=$("#demo").disabled=true;
+  $("#status").textContent="Starting background analysis…";
+  try{
+    const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(body||{})});
+    jobId=(await r.json()).job_id;
+    poll();
+  }catch(e){ $("#status").textContent="Failed to start: "+e; reset(); }
+}
+function reset(){ $("#go").disabled=$("#demo").disabled=false; }
+
+async function poll(){
+  const r=await fetch(`/api/jobs/${jobId}`); const j=await r.json();
+  if(j.status==="done"){ report=j.result; $("#status").textContent=""; reset(); render(); }
+  else if(j.status==="error"){ $("#status").textContent="❌ "+j.error; reset(); }
+  else{ $("#status").textContent="⏳ "+j.status+"… (fetching → AST parsing → dependency graph → risk scan)";
+        setTimeout(poll,1200); }
+}
+$("#go").onclick=()=>start({repo_url:$("#url").value.trim()},"/api/analyze");
+$("#demo").onclick=()=>start({},"/api/analyze/demo");
+$("#url").addEventListener("keydown",e=>{if(e.key==="Enter")$("#go").click()});
+
+const TABS=[["overview","🧭 Overview"],["graph","🕸️ Dependency Graph"],
+  ["routes","🛣️ API Routes"],["schema","🗄️ DB Schema"],
+  ["risks","⚠️ Bugs & Risks"],["ask","🤖 Ask the Codebase"]];
+
+function render(){
+  $("#main").hidden=false;
+  $("#repoName").textContent=report.repo;
+  const s=report.summary, sev=s.risks_by_severity||{};
+  const cards=[[s.files,"files analyzed"],[s.lines.toLocaleString(),"lines of code"],
+    [Object.keys(s.languages).length,"languages"],[s.api_routes,"API routes"],
+    [s.db_models,"DB models"],[s.dependency_edges,"dependency edges"],
+    [s.circular_groups,"circular groups"],
+    [(sev.critical||0)+(sev.high||0),"critical+high risks"]];
+  $("#cards").innerHTML=cards.map(([n,l])=>
+    `<div class="card"><b>${n}</b><small>${l}</small></div>`).join("");
+  $("#tabs").innerHTML=TABS.map(([id,l],i)=>
+    `<button data-t="${id}" class="${i===0?"on":""}">${l}</button>`).join("");
+  document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{
+    document.querySelectorAll("#tabs button").forEach(x=>x.classList.remove("on"));
+    b.classList.add("on");
+    document.querySelectorAll(".panel").forEach(p=>p.classList.remove("on"));
+    $("#p-"+b.dataset.t).classList.add("on");
+  });
+  $("#p-overview").classList.add("on");
+  renderOverview(); renderGraph(); renderRoutes(); renderSchema(); renderRisks();
+}
+
+function bars(obj){
+  const max=Math.max(...Object.values(obj),1);
+  return Object.entries(obj).map(([k,v])=>
+    `<div class="row" style="margin:6px 0"><span style="width:130px">${esc(k)}</span>
+     <span class="bar" style="flex:1"><i style="width:${v/max*100}%"></i></span>
+     <b>${v}</b></div>`).join("");
+}
+
+function renderOverview(){
+  const s=report.summary,o=report.onboarding,a=report.architecture;
+  $("#p-overview").innerHTML=`
+    <h3>Languages</h3>${bars(s.languages)}
+    <h3>Architecture layers</h3>${bars(s.layers)}
+    <h3>Modules</h3>
+    <table><tr><th>Module</th><th>Files</th><th>Lines</th><th>Layers</th></tr>
+    ${a.modules.map(m=>`<tr><td><code>${esc(m.name)}</code></td><td>${m.files}</td>
+      <td>${m.lines}</td><td>${esc(Object.keys(m.layers).join(", "))}</td></tr>`).join("")}
+    </table>
+    ${a.module_edges.length?`<h3>Module dependencies</h3><p>${
+      a.module_edges.map(e=>`<code>${esc(e.source)}</code> → <code>${esc(e.target)}</code> (${e.count})`).join("<br>")}</p>`:""}
+    <h3>🚀 New developer? Start here</h3>
+    <p class="muted">Entry points: ${o.entry_points.map(p=>`<code>${esc(p)}</code>`).join(", ")||"none detected"}</p>
+    <ol>${o.reading_order.map(p=>`<li><code>${esc(p)}</code></li>`).join("")}</ol>
+    <h3>Key files (most depended on)</h3>
+    <table><tr><th>File</th><th>Dependents</th><th>Lines</th></tr>
+    ${o.key_files.map(f=>`<tr><td><code>${esc(f.path)}</code></td><td>${f.dependents}</td><td>${f.lines}</td></tr>`).join("")}
+    </table>
+    <p class="muted">External packages: ${s.external_packages.map(esc).join(", ")||"—"}</p>`;
+}
+
+function renderGraph(){
+  const edges=report.dependencies.edges;
+  const deg={}; edges.forEach(e=>{deg[e.source]=(deg[e.source]||0)+1;deg[e.target]=(deg[e.target]||0)+1});
+  const nodes=Object.keys(deg).sort((a,b)=>deg[b]-deg[a]).slice(0,60);
+  const keep=new Set(nodes), pos={};
+  nodes.forEach((n,i)=>{const t=i/nodes.length*Math.PI*2;
+    pos[n]=[500+Math.cos(t)*400,260+Math.sin(t)*205];});
+  const svg=$("#svg");
+  svg.innerHTML=
+    edges.filter(e=>keep.has(e.source)&&keep.has(e.target)).map(e=>
+      `<line class="edge" x1="${pos[e.source][0]}" y1="${pos[e.source][1]}"
+             x2="${pos[e.target][0]}" y2="${pos[e.target][1]}"/>`).join("")+
+    nodes.map(n=>`<g class="node" data-f="${esc(n)}">
+      <circle cx="${pos[n][0]}" cy="${pos[n][1]}" r="${5+Math.min(deg[n],14)}"/>
+      <text x="${pos[n][0]+10}" y="${pos[n][1]+3}">${esc(n.split("/").pop())}</text></g>`).join("");
+  svg.querySelectorAll(".node").forEach(g=>g.onclick=()=>showImpact(g.dataset.f));
+  $("#impact").innerHTML=nodes.length?"":'<p class="muted">No internal dependencies detected.</p>';
+}
+
+async function showImpact(file){
+  const r=await fetch(`/api/jobs/${jobId}/impact?file=${encodeURIComponent(file)}`);
+  const im=await r.json(), affected=new Set(im.all_affected);
+  document.querySelectorAll(".node").forEach(g=>{
+    g.classList.toggle("sel",g.dataset.f===file);
+    g.classList.toggle("hit",affected.has(g.dataset.f));
+  });
+  $("#impact").innerHTML=`<h3>💥 Impact of changing <code>${esc(file)}</code></h3>
+    <p>Blast radius: <b>${im.blast_radius}</b> file(s) affected.</p>
+    <p><b>Directly depended on by:</b><br>${im.direct_dependents.map(f=>`<code>${esc(f)}</code>`).join("<br>")||"—"}</p>
+    <p><b>All affected (transitive):</b><br>${im.all_affected.map(f=>`<code>${esc(f)}</code>`).join("<br>")||"—"}</p>
+    <p><b>It depends on:</b><br>${im.depends_on.map(f=>`<code>${esc(f)}</code>`).join("<br>")||"—"}</p>`;
+}
+
+function renderRoutes(){
+  $("#p-routes").innerHTML=report.api_routes.length?
+    `<table><tr><th>Method</th><th>Path</th><th>Handler</th><th>File</th></tr>
+     ${report.api_routes.map(r=>`<tr>
+       <td>${r.methods.map(m=>`<span class="pill method">${esc(m)}</span>`).join(" ")}</td>
+       <td><code>${esc(r.path)}</code></td><td>${esc(r.handler||"—")}</td>
+       <td><code>${esc(r.file)}:${r.line}</code></td></tr>`).join("")}</table>`
+    :'<p class="muted">No API routes detected.</p>';
+}
+
+function renderSchema(){
+  $("#p-schema").innerHTML=report.db_schema.length?
+    report.db_schema.map(m=>`<h3>🗄️ ${esc(m.name)}
+      <small class="muted">table <code>${esc(m.table)}</code> · ${esc(m.source)} · <code>${esc(m.file)}</code></small></h3>
+      <table><tr><th>Field</th><th>Type</th></tr>
+      ${m.fields.map(f=>`<tr><td><code>${esc(f.name)}</code></td><td>${esc(f.type)}</td></tr>`).join("")}
+      </table>`).join("")
+    :'<p class="muted">No database schema detected (SQL DDL, Prisma, SQLAlchemy/Django models are supported).</p>';
+}
+
+function renderRisks(){
+  const order={critical:0,high:1,medium:2,low:3};
+  const risks=[...report.risks].sort((a,b)=>order[a.severity]-order[b.severity]);
+  $("#p-risks").innerHTML=risks.length?
+    `<table><tr><th>Severity</th><th>Issue</th><th>Location</th><th>Detail</th></tr>
+     ${risks.map(r=>`<tr><td><span class="pill ${r.severity}">${r.severity}</span></td>
+       <td>${esc(r.kind)}</td><td><code>${esc(r.file)}:${r.line}</code></td>
+       <td>${esc(r.detail)}</td></tr>`).join("")}</table>`
+    :'<p>✅ No risks detected.</p>';
+}
+
+$("#askBtn").onclick=async()=>{
+  const q=$("#q").value.trim(); if(!q)return;
+  $("#answer").innerHTML='<p class="muted">Searching the codebase…</p>';
+  const r=await fetch(`/api/jobs/${jobId}/ask`,{method:"POST",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify({question:q})});
+  const a=await r.json();
+  $("#answer").innerHTML=`<p>${esc(a.answer).replace(/\n/g,"<br>")}</p>
+    <p class="muted">mode: ${esc(a.mode)}</p>`+
+    a.sources.map(s=>`<h4><code>${esc(s.file)}:${s.line}</code></h4>
+      <pre>${esc(s.excerpt)}</pre>`).join("");
+};
+$("#q").addEventListener("keydown",e=>{if(e.key==="Enter")$("#askBtn").click()});
+</script>
+</body>
+</html>
